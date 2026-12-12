@@ -1,7 +1,7 @@
 export type Passenger = { id: string; name: string; weight: number };
 
 export function syncPassengersToPeople(passengers: Passenger[], totalPeople: number) {
-  const peopleCount = Math.max(2, Math.floor(totalPeople));
+  const peopleCount = Number.isFinite(totalPeople) ? Math.min(100, Math.max(2, Math.floor(totalPeople))) : 2;
   return Array.from({ length: peopleCount }, (_, index) =>
     passengers[index] ?? {
       id: crypto.randomUUID(),
@@ -12,7 +12,7 @@ export function syncPassengersToPeople(passengers: Passenger[], totalPeople: num
 }
 
 export function migrateLegacyPassengers(passengers: Passenger[], totalPeople: number) {
-  const peopleCount = Math.max(2, Math.floor(totalPeople));
+  const peopleCount = Number.isFinite(totalPeople) ? Math.min(100, Math.max(2, Math.floor(totalPeople))) : 2;
   const migrated =
     passengers.length === peopleCount - 1
       ? [{ id: crypto.randomUUID(), name: "司機", weight: 100 }, ...passengers]

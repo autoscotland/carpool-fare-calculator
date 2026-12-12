@@ -10,7 +10,7 @@
 - ETC 預估與實際金額覆蓋
 - 依上下交流道試算單程或原路來回 ETC
 - 手動輸入 Google 地圖查得的總公里數
-- 10／50／100 元進位
+- 不進位時精確分攤至小數兩位；也可選 10／50／100 元無條件進位
 - 新行程預設無條件進位至 10 元
 - 成人、兒童與中途搭乘的個別權重
 - LINE 簡潔版／明細版分享文字
@@ -41,7 +41,7 @@ npm test
 
 ## 中油 95 油價連動
 
-內建油價來自[台灣中油汽柴油歷史價格](https://www.cpc.com.tw/historyprice.aspx?n=2890)。費率採有狀態的升降級規則：
+內建油價來自[台灣中油官方牌價](https://vipmbr.cpc.com.tw/openData/MainProdListPrice)。費率採有狀態的升降級規則：
 
 - 5 元費率遇油價高於 24 元，升為 6 元；6 元費率遇油價低於 22 元，降為 5 元
 - 6 元費率遇油價高於 29 元，升為 7 元；7 元費率遇油價低於 27 元，降為 6 元
@@ -53,7 +53,7 @@ npm test
 npm run fuel:update
 ```
 
-`.github/workflows/update-fuel-price.yml` 每天會在台灣時間上午 10 點與下午 6 點自動檢查；資料有變化才更新 `public/data/fuel-price.json` 並觸發網站部署。網站會直接讀取 GitHub Pages 上的最新油價資料，因此其他發布網址也能同步套用，不必等待重新部署。
+`.github/workflows/update-fuel-price.yml` 每兩小時自動檢查；資料有變化才更新 `public/data/fuel-price.json` 並觸發網站部署。網站會直接讀取 GitHub Pages 上的最新油價資料，因此其他發布網址也能同步套用，不必等待重新部署。
 
 ## ETC 官方資料
 
@@ -68,7 +68,7 @@ npm run fuel:update
 npm run data:update-etc
 ```
 
-產出的 `public/data/etc-network.json` 會記錄下載時間與來源。ETC 試算採有方向路網，支援免費國道路段銜接收費國道；結果是單趟路線預估，實際扣款仍以遠通紀錄為準。
+產出的 `public/data/etc-network.json` 會記錄下載時間與來源。ETC 試算採有方向路網，支援免費國道銜接收費國道。一般日依小型車每日 20 公里扣抵及逾 200 公里長途折扣試算，可選 eTag 足額扣款九折、來回同日或分日。一般日估算假設當天沒有其他收費路段，不適用連假差別費率或單趟跨午夜。實際扣款以遠通紀錄為準，可手動覆蓋預估。
 
 ## 部署
 

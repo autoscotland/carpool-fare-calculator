@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { findEtcRoute, type EtcNetwork, type EtcRoute } from "../lib/etc";
-import { migrateLegacyPassengers, syncPassengersToPeople, type Passenger } from "../lib/passengers";
+import { estimateEtcToll, findEtcRoute, type EtcNetwork, type EtcRoute } from "../lib/etc";
+import { migrateLegacyPassengers, syncPassengersToPeople } from "../lib/passengers";
 import {
   isValidFuelPriceData,
   nextMileageRate,
@@ -10,30 +10,7 @@ import {
   type FuelRateState,
 } from "../lib/fuel";
 
-type Mode = "owner" | "everyone" | "fuel";
-type RoundTo = 0 | 10 | 50 | 100;
-type Trip = {
-  id: string;
-  name: string;
-  route: string;
-  distance: number | "";
-  mode: Mode;
-  rate: number;
-  autoFuelRate: boolean;
-  fuelReferencePrice: number;
-  fuelEffectiveDate: string;
-  efficiency: number;
-  fuelPrice: number;
-  etcEstimate: number;
-  etcActual: number | "";
-  parking: number;
-  other: number;
-  roundTo: RoundTo;
-  totalPeople: number;
-  freePassengers: number;
-  passengers: Passenger[];
-  savedAt?: string;
-};
+import { calculateTrip, type RoundTo, type Trip } from "../lib/trip";
 
 const demo: Trip = {
   id: "current",
@@ -47,6 +24,7 @@ const demo: Trip = {
   fuelEffectiveDate: "2026-07-20",
   efficiency: 9,
   fuelPrice: 31.3,
+  autoPureFuelPrice: true,
   etcEstimate: 0,
   etcActual: "",
   parking: 0,
@@ -78,44 +56,9 @@ const money = (value: number) =>
   new Intl.NumberFormat("zh-TW", {
     style: "currency",
     currency: "TWD",
-    maximumFractionDigits: 0,
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
   }).format(Number.isFinite(value) ? value : 0);
-
-const ceilTo = (value: number, unit: RoundTo) =>
-  unit ? Math.ceil(value / unit) * unit : Math.ceil(value);
-
-export function calculateTrip(trip: Trip) {
-  const hasDistance =
-    trip.distance !== "" &&
-    Number.isFinite(Number(trip.distance)) &&
-    Number(trip.distance) > 0;
-  const distance = hasDistance ? Number(trip.distance) : 0;
-  const etc = trip.etcActual === "" ? trip.etcEstimate : trip.etcActual;
-  const mileage =
-    trip.mode === "fuel"
-      ? (distance / Math.max(trip.efficiency, 0.1)) * trip.fuelPrice
-      : distance * trip.rate;
-  const subtotal = mileage + etc + trip.parking + trip.other;
-  const total = subtotal;
-  const eligible =
-    trip.mode === "everyone"
-      ? Math.max(1, trip.totalPeople - trip.freePassengers)
-      : Math.max(1, trip.totalPeople - 1 - trip.freePassengers);
-  const payingPassengerCount = trip.mode === "everyone" ? Math.max(0, eligible - 1) : eligible;
-  const roster = syncPassengersToPeople(trip.passengers, trip.totalPeople);
-  const driver = roster[0];
-  const weights = roster.slice(1, payingPassengerCount + 1);
-  const driverWeight = trip.mode === "everyone" ? Math.max(0, driver.weight) : 0;
-  const weightTotal = weights.reduce((sum, person) => sum + Math.max(0, person.weight), driverWeight) || eligible * 100;
-  const shares = weights.map((person) => {
-    const raw = total * (Math.max(0, person.weight) / weightTotal);
-    return { ...person, raw, suggested: ceilTo(raw, trip.roundTo) };
-  });
-  const collected = shares.reduce((sum, person) => sum + person.suggested, 0);
-  const driverShare = trip.mode === "everyone" ? total * (driverWeight / weightTotal) : Math.max(0, total - collected);
-  const driverSuggested = trip.mode === "everyone" ? ceilTo(driverShare, trip.roundTo) : 0;
-  return { hasDistance, etc, mileage, subtotal, total, eligible, driver, shares, collected, driverShare, driverSuggested, margin: collected + driverSuggested - total };
-}
 
 function NumberField({
   label,
@@ -165,6 +108,8 @@ export default function Home() {
   const [etcStart, setEtcStart] = useState("");
   const [etcEnd, setEtcEnd] = useState("");
   const [etcRoundTrip, setEtcRoundTrip] = useState(true);
+  const [etcSameDay, setEtcSameDay] = useState(true);
+  const [etcPricing, setEtcPricing] = useState<"etag" | "standard" | "gross">("etag");
   const [etcRoute, setEtcRoute] = useState<EtcRoute | null>(null);
   const [showStickyResult, setShowStickyResult] = useState(false);
   const [fuelRateState, setFuelRateState] = useState<FuelRateState>(fallbackFuelState);
@@ -173,7 +118,14 @@ export default function Home() {
   const heroRef = useRef<HTMLElement>(null);
   const result = useMemo(() => calculateTrip(trip), [trip]);
   const modeLabel = trip.mode === "everyone" ? "全員平均" : trip.mode === "owner" ? "車主保本" : "純油資";
-  const suggestedFare = result.shares[0]?.suggested || 0;
+  const suggestedFare = result.lowestFare;
+  const etcNeedsRecalc = trip.etcEstimateOrigin === "pending" && trip.etcActual === "";
+  const fareReady = result.ready && !etcNeedsRecalc;
+  const inputHint = etcNeedsRecalc ? "請重新試算 ETC 或手動填寫金額" :
+    !result.hasDistance ? "請先輸入總公里數" :
+    !result.hasFuelInputs ? "請填寫有效的油耗與油價" : "請確認輸入的金額";
+  const fareDisplay = result.eligible ? money(suggestedFare) : "無需向乘客收費";
+  const ratesDiffer = result.paidShares.some(person => person.suggested !== suggestedFare);
 
   useEffect(() => {
     const publicBase =
@@ -197,10 +149,10 @@ export default function Home() {
       setFuelRateState(previousFuelState);
       if (storageVersion === "7" && saved) {
         const restored = JSON.parse(saved);
-        setTrip({ ...demo, ...restored, passengers: syncPassengersToPeople(restored.passengers ?? [], restored.totalPeople ?? demo.totalPeople), id: "current" });
+        setTrip({ ...demo, ...restored, autoPureFuelPrice: restored.autoPureFuelPrice ?? (!restored.savedAt && (restored.fuelPrice === undefined || restored.fuelPrice === demo.fuelPrice)), passengers: syncPassengersToPeople(restored.passengers ?? [], restored.totalPeople ?? demo.totalPeople), id: "current" });
       } else if (saved) {
         const restored = JSON.parse(saved);
-        setTrip({ ...demo, ...restored, passengers: migrateLegacyPassengers(restored.passengers ?? [], restored.totalPeople ?? demo.totalPeople), id: "current" });
+        setTrip({ ...demo, ...restored, autoPureFuelPrice: restored.autoPureFuelPrice ?? (!restored.savedAt && (restored.fuelPrice === undefined || restored.fuelPrice === demo.fuelPrice)), passengers: migrateLegacyPassengers(restored.passengers ?? [], restored.totalPeople ?? demo.totalPeople), id: "current" });
         localStorage.setItem("carpool-schema-version", "7");
       } else {
         setTrip({ ...demo });
@@ -233,24 +185,19 @@ export default function Home() {
         return response;
       })
       .then((data: FuelPriceData) => {
-        if (!isValidFuelPriceData(data)) throw new Error("invalid fuel price");
+        if (!isValidFuelPriceData(data) || data.effectiveDate < previousFuelState.effectiveDate) throw new Error("invalid or older fuel price");
         const rate =
-          previousFuelState.effectiveDate === data.effectiveDate
+          previousFuelState.effectiveDate === data.effectiveDate && previousFuelState.price === data.price
             ? previousFuelState.rate
             : nextMileageRate(previousFuelState.rate, data.price);
         const nextState = { ...data, rate };
         setFuelRateState(nextState);
         localStorage.setItem("carpool-fuel-rate", JSON.stringify(nextState));
-        setTrip((current) =>
-          current.autoFuelRate
-            ? {
-                ...current,
-                rate,
-                fuelReferencePrice: data.price,
-                fuelEffectiveDate: data.effectiveDate,
-              }
-            : current,
-        );
+        setTrip((current) => current.savedAt ? current : {
+          ...current,
+          ...(current.autoFuelRate ? { rate, fuelReferencePrice: data.price, fuelEffectiveDate: data.effectiveDate } : {}),
+          ...(current.autoPureFuelPrice ? { fuelPrice: data.price } : {}),
+        });
       })
       .catch(() => setFuelDataStale(true));
     if ("serviceWorker" in navigator) {
@@ -284,7 +231,7 @@ export default function Home() {
     setTrip((current) => ({ ...current, [key]: value }));
 
   const updateTotalPeople = (value: number | "") => {
-    const totalPeople = Math.max(2, Math.floor(Number(value)));
+    const totalPeople = Math.min(100, Math.max(2, Math.floor(Number(value))));
     setTrip((current) => ({
       ...current,
       totalPeople,
@@ -309,6 +256,7 @@ export default function Home() {
     setTrip((current) => ({
       ...current,
       autoFuelRate: enabled,
+      ...(enabled ? { savedAt: undefined } : {}),
       rate: enabled ? fuelRateState.rate : 6,
       fuelReferencePrice: enabled ? fuelRateState.price : current.fuelReferencePrice,
       fuelEffectiveDate: enabled ? fuelRateState.effectiveDate : current.fuelEffectiveDate,
@@ -330,9 +278,9 @@ export default function Home() {
         return bundledResponse.json();
       })
       .then((data: FuelPriceData) => {
-        if (!isValidFuelPriceData(data)) throw new Error("invalid fuel price");
+        if (!isValidFuelPriceData(data) || data.effectiveDate < fuelRateState.effectiveDate) throw new Error("invalid or older fuel price");
         const rate =
-          fuelRateState.effectiveDate === data.effectiveDate
+          fuelRateState.effectiveDate === data.effectiveDate && fuelRateState.price === data.price
             ? fuelRateState.rate
             : nextMileageRate(fuelRateState.rate, data.price);
         const nextState = { ...data, rate };
@@ -342,6 +290,8 @@ export default function Home() {
         setTrip((current) => ({
           ...current,
           autoFuelRate: true,
+          savedAt: undefined,
+          ...(current.autoPureFuelPrice ? { fuelPrice: data.price } : {}),
           rate,
           fuelReferencePrice: data.price,
           fuelEffectiveDate: data.effectiveDate,
@@ -355,58 +305,73 @@ export default function Home() {
       .finally(() => setFuelDataLoading(false));
   };
 
+  const invalidateEtc = (failed = false) => {
+    setEtcRoute(null);
+    setTrip((current) => current.etcEstimateOrigin === "route" ||
+      (failed && current.etcEstimateOrigin !== "manual")
+      ? { ...current, etcEstimate: 0, etcEstimateOrigin: "pending" }
+      : current);
+  };
+
+  const resetEtcUi = () => {
+    setEtcRoute(null);
+    setEtcStart("");
+    setEtcEnd("");
+  };
+
   const calculateEtc = () => {
     if (!etcNetwork || !etcStart || !etcEnd) return notify("請選擇上下交流道");
     const outbound = findEtcRoute(etcNetwork, etcStart, etcEnd);
-    if (!outbound) return notify("目前資料找不到可銜接的國道路線");
-    let totalToll = outbound.toll;
-    let totalDistance = outbound.distance;
-    if (etcRoundTrip) {
-      const inbound = findEtcRoute(etcNetwork, etcEnd, etcStart);
-      if (!inbound) return notify("找不到回程方向，請關閉原路來回並手動填寫");
-      totalToll += inbound.toll;
-      totalDistance += inbound.distance;
+    if (!outbound) {
+      invalidateEtc(true);
+      return notify("找不到這個方向的國道路線，請確認匝道方向或手動填寫");
     }
-    const rounded = Math.round(totalToll);
-    setEtcRoute({ ...outbound, toll: rounded, distance: totalDistance });
-    update("etcEstimate", rounded);
+    const inbound = etcRoundTrip ? findEtcRoute(etcNetwork, etcEnd, etcStart) : null;
+    if (etcRoundTrip && !inbound) {
+      invalidateEtc(true);
+      return notify("找不到原路回程，請改算單程或手動填寫");
+    }
+    const toll = estimateEtcToll(outbound, inbound, {
+      sameDay: etcSameDay,
+      eTagDiscount: etcPricing === "etag",
+      useGross: etcPricing === "gross",
+    });
+    setEtcRoute({
+      ...outbound, toll, distance: outbound.distance + (inbound?.distance ?? 0),
+      roads: [...new Set([...outbound.roads, ...(inbound?.roads ?? [])])],
+    });
+    setTrip((current) => ({ ...current, etcEstimate: toll, etcEstimateOrigin: "route" }));
     notify("ETC 預估已帶入費用明細");
   };
 
   const shareText = (full = false) => {
-    const lines = [
-      "🚗 共乘車資分攤",
-      `總里程：${trip.distance} 公里`,
-      `ETC：${money(Number(result.etc))}`,
-      `停車：${money(trip.parking)}`,
-      `付費乘客：${result.eligible} 人`,
-      "",
-      `本次每位乘客：${money(result.shares[0]?.suggested || 0)} 起`,
-    ];
-    if (trip.name || trip.route) lines.splice(1, 0, `行程：${trip.name || trip.route}`);
+    const lines = ["🚗 共乘車資分攤"];
+    if (trip.name || trip.route) lines.push(`行程：${trip.name || trip.route}`);
+    lines.push(`總里程：${trip.distance} 公里`, `ETC：${money(result.etc)}`, `停車：${money(trip.parking)}`,
+      `付費乘客：${result.eligible} 人`);
     if (full) {
-      lines.splice(3, 0, `里程費：${money(result.mileage)}`, `總交通成本：${money(result.total)}`);
-      if (trip.mode !== "fuel") {
-        lines.splice(
-          3,
-          0,
-          `95無鉛牌價：${trip.fuelReferencePrice} 元/L`,
-          `適用費率：${trip.rate} 元/km`,
-        );
-      }
-      if (result.shares.some((person) => person.weight !== 100)) {
-        lines.push("", ...result.shares.map((person) => `${person.name}：${money(person.suggested)}`));
-      }
+      lines.push(`其他：${money(trip.other)}`, `${trip.mode === "fuel" ? "推估油資" : "里程費"}：${money(result.mileage)}`,
+        `總交通成本：${money(result.total)}`);
+      if (trip.mode !== "fuel") lines.push(`適用費率：${trip.rate} 元/km`);
+      if (trip.mode !== "fuel" && trip.autoFuelRate) lines.push(`95無鉛牌價：${trip.fuelReferencePrice} 元/L`);
+      if (trip.mode === "fuel") lines.push(`計算油價：${trip.fuelPrice} 元/L`);
     }
+    lines.push("");
+    if (!result.eligible) lines.push("本趟無需向乘客收費");
+    else if (full || ratesDiffer) lines.push(...result.paidShares.map(person => `${person.name}：${money(person.suggested)}`));
+    else lines.push(`每位付費乘客：${fareDisplay}`);
+    if (trip.mode === "everyone") lines.push(`司機分攤：${money(result.driverSuggested)}`);
     return lines.join("\n");
   };
 
   const copyShare = async (full = false) => {
+    if (!fareReady) return notify(inputHint);
     await navigator.clipboard.writeText(shareText(full));
     notify("已複製，可直接貼到 LINE");
   };
 
   const saveTrip = () => {
+    if (!fareReady) return notify(inputHint);
     const saved = { ...trip, id: crypto.randomUUID(), savedAt: new Date().toISOString() };
     const next = [saved, ...history].slice(0, 30);
     setHistory(next);
@@ -448,25 +413,25 @@ export default function Home() {
         data-testid="sticky-result"
       >
         <span><b>建議每位收費</b><small>{modeLabel}</small></span>
-        <strong>{result.hasDistance ? `NT$${Math.round(suggestedFare).toLocaleString("zh-TW")}` : "尚未計算"}</strong>
+        <strong>{fareReady ? fareDisplay : "尚未計算"}</strong>
       </button>
 
       {tab === "calculator" && (
         <>
           <section className="hero-card" ref={heroRef} id="fare-result">
             <div className="hero-label"><span className="pulse" /> 建議每位乘客收費</div>
-            <div className={`price ${result.hasDistance ? "" : "pending"}`}>
-              {result.hasDistance ? <>{money(suggestedFare)}<small>起</small></> : "尚未計算"}
+            <div className={`price ${fareReady ? "" : "pending"}`}>
+              {fareReady ? <>{fareDisplay}{ratesDiffer && <small>起</small>}</> : "尚未計算"}
             </div>
             <div className="hero-meta">
-              {result.hasDistance ? <><span>{result.eligible} 位付費乘客</span><i />
-                <span>{trip.mode === "everyone" ? `全員總分攤 ${money(result.collected + result.driverSuggested)}` : `預估收款 ${money(result.collected)}`}</span></> : <span>請先輸入總公里數</span>}
+              {fareReady ? <><span>{result.eligible} 位付費乘客</span><i />
+                <span>{trip.mode === "everyone" ? `全員總分攤 ${money(result.collected + result.driverSuggested)}` : `預估收款 ${money(result.collected)}`}</span></> : <span>{inputHint}</span>}
             </div>
-            <div className={`coverage ${result.hasDistance ? (result.margin >= 0 ? "safe" : "warn") : "pending"}`}>
-              {result.hasDistance ? <>
+            <div className={`coverage ${fareReady ? (result.margin >= 0 ? "safe" : "warn") : "pending"}`}>
+              {fareReady ? <>
                 {result.margin >= 0 ? "✓ 已涵蓋本趟成本" : `尚差 ${money(Math.abs(result.margin))}`}
-                <b>{result.margin >= 0 ? `進位餘額 ${money(result.margin)}` : "請調高費率"}</b>
-              </> : "填入公里數後，這裡會即時顯示建議收費"}
+                <b>{result.margin >= 0 ? `進位餘額 ${money(result.margin)}` : (result.eligible || result.driverSuggested ? "未全額分攤" : "目前沒有分攤人員")}</b>
+              </> : inputHint}
             </div>
           </section>
 
@@ -480,22 +445,37 @@ export default function Home() {
           <section className="card">
             <div className="section-heading"><div><small>ETC</small><h2>上下交流道試算</h2></div><span className="step-icon">道</span></div>
             <div className="two-col">
-              <label className="field"><span>上交流道國道</span><select value={etcStartRoad} onChange={(event) => { setEtcStartRoad(event.target.value); setEtcStart(""); }}>{roads.map((road) => <option key={road}>{road}</option>)}</select></label>
-              <label className="field"><span>去程上交流道</span><select value={etcStart} onChange={(event) => setEtcStart(event.target.value)}><option value="">請選擇</option>{nodesForRoad(etcStartRoad).map((node) => <option key={node.id} value={node.id}>{node.name}</option>)}</select></label>
-              <label className="field"><span>下交流道國道</span><select value={etcEndRoad} onChange={(event) => { setEtcEndRoad(event.target.value); setEtcEnd(""); }}>{roads.map((road) => <option key={road}>{road}</option>)}</select></label>
-              <label className="field"><span>去程下交流道</span><select value={etcEnd} onChange={(event) => setEtcEnd(event.target.value)}><option value="">請選擇</option>{nodesForRoad(etcEndRoad).map((node) => <option key={node.id} value={node.id}>{node.name}</option>)}</select></label>
+              <label className="field"><span>上交流道國道</span><select value={etcStartRoad} onChange={(event) => { setEtcStartRoad(event.target.value); setEtcStart(""); invalidateEtc(); }}>{roads.map((road) => <option key={road}>{road}</option>)}</select></label>
+              <label className="field"><span>去程上交流道</span><select value={etcStart} onChange={(event) => { setEtcStart(event.target.value); invalidateEtc(); }}><option value="">請選擇</option>{nodesForRoad(etcStartRoad).map((node) => <option key={node.id} value={node.id}>{node.name}</option>)}</select></label>
+              <label className="field"><span>下交流道國道</span><select value={etcEndRoad} onChange={(event) => { setEtcEndRoad(event.target.value); setEtcEnd(""); invalidateEtc(); }}>{roads.map((road) => <option key={road}>{road}</option>)}</select></label>
+              <label className="field"><span>去程下交流道</span><select value={etcEnd} onChange={(event) => { setEtcEnd(event.target.value); invalidateEtc(); }}><option value="">請選擇</option>{nodesForRoad(etcEndRoad).map((node) => <option key={node.id} value={node.id}>{node.name}</option>)}</select></label>
             </div>
             <div className="route-tools etc-tools">
-              <label><input type="checkbox" checked={etcRoundTrip} onChange={(event) => setEtcRoundTrip(event.target.checked)} /> 原路來回</label>
+              <label><input type="checkbox" checked={etcRoundTrip} onChange={(event) => { setEtcRoundTrip(event.target.checked); invalidateEtc(); }} /> 原路來回</label>
               <span>車種：小型車</span>
-              <span>{new Date().toLocaleDateString("zh-TW")}</span>
+            </div>
+            <div className="two-col">
+              <label className="field"><span>通行費估法</span>
+                <select value={etcPricing} onChange={(event) => { setEtcPricing(event.target.value as typeof etcPricing); invalidateEtc(); }}>
+                  <option value="etag">一般日，eTag 足額扣款</option>
+                  <option value="standard">一般日，不計 eTag 九折</option>
+                  <option value="gross">只看門架牌價（非連假實扣）</option>
+                </select>
+              </label>
+              {etcRoundTrip && etcPricing !== "gross" && <label className="field"><span>來回日期</span>
+                <select value={etcSameDay ? "same" : "separate"} onChange={(event) => { setEtcSameDay(event.target.value === "same"); invalidateEtc(); }}>
+                  <option value="same">同一天</option>
+                  <option value="separate">不同天</option>
+                </select>
+              </label>}
             </div>
             <button className="primary route-action" onClick={calculateEtc}>試算 ETC 並帶入</button>
             {etcRoute && <div className="etc-result">
               <span>本行程 ETC 預估</span><strong>{money(etcRoute.toll)}</strong>
               <p>{etcRoute.roads.join(" → ")} · 約 {etcRoute.distance.toFixed(1)} 公里{etcRoundTrip ? "（含來回）" : ""}</p>
             </div>}
-            <div className="api-note">資料來源：交通部高速公路局官方牌價與交流道資料。這是單趟路線預估；每日優惠里程、長途折扣、連假差別費率與當日其他國道路程可能使實際扣款不同，行程後請在下方填入實際金額覆蓋。</div>
+            {etcNeedsRecalc && <p className="helper" role="status">條件已變更，舊的自動預估已清除。請重新試算，或手動輸入 ETC 金額。</p>}
+            <div className="api-note">一般日試算假設同車當天沒有其他收費路程，按高公局每日 20 公里優惠、長途折扣結算。跨午夜及連假特殊費率不自動套用。若有其他路程或要確認金額，請以實際扣款覆蓋。<a href="https://www.freeway.gov.tw/etc/QADetail.aspx?QID=36" target="_blank" rel="noreferrer"> 高公局計費說明</a></div>
           </section>
 
           <section className="card">
@@ -513,7 +493,7 @@ export default function Home() {
             </div>
             <div className="two-col">
               <NumberField label="車上總人數" value={trip.totalPeople} onChange={updateTotalPeople} suffix="人" min={2} />
-              <NumberField label="免費乘客" value={trip.freePassengers} onChange={(v) => update("freePassengers", Math.min(trip.totalPeople - 1, Number(v)))} suffix="人" />
+              <NumberField label="免費乘客" value={trip.freePassengers} onChange={(v) => update("freePassengers", Math.min(trip.totalPeople - 1, Math.floor(Number(v))))} suffix="人" />
             </div>
             <div className="count-strip"><span>付費乘客</span><b>{result.eligible} 人</b></div>
           </section>
@@ -538,12 +518,18 @@ export default function Home() {
               </>
             ) : (
               <div className="two-col">
-                <NumberField label="平均油耗" value={trip.efficiency} onChange={(v) => update("efficiency", Number(v))} suffix="km/L" step={0.1} min={0.1} />
-                <NumberField label="每公升油價" value={trip.fuelPrice} onChange={(v) => update("fuelPrice", Number(v))} suffix="元" step={0.1} />
+                <NumberField label="平均油耗" value={trip.efficiency} onChange={(v) => update("efficiency", v)} suffix="km/L" step={0.1} min={0.1} />
+                <label className="auto-rate-toggle">
+                  <input type="checkbox" checked={Boolean(trip.autoPureFuelPrice)} onChange={(event) => setTrip(current => ({ ...current, autoPureFuelPrice: event.target.checked,
+                    ...(event.target.checked ? { fuelPrice: fuelRateState.price, savedAt: undefined } : {}),
+                  }))} />
+                  <span><b>使用中油 95 牌價</b><small>{fuelRateState.price.toFixed(1)} 元/L · {fuelRateState.effectiveDate}</small></span>
+                </label>
+                <NumberField label="每公升油價" value={trip.fuelPrice} onChange={(v) => update("fuelPrice", v)} suffix="元" step={0.1} disabled={Boolean(trip.autoPureFuelPrice)} />
               </div>
             )}
             <div className="two-col">
-              <NumberField label="ETC 預估" value={trip.etcEstimate} onChange={(v) => update("etcEstimate", Number(v))} suffix="元" />
+              <NumberField label="ETC 預估" value={trip.etcEstimate} onChange={(v) => { setEtcRoute(null); setTrip((current) => ({ ...current, etcEstimate: Number(v), etcEstimateOrigin: "manual" })); }} suffix="元" />
               <NumberField label="ETC 實際" value={trip.etcActual} onChange={(v) => update("etcActual", v)} suffix="元" />
               <NumberField label="停車費" value={trip.parking} onChange={(v) => update("parking", Number(v))} suffix="元" />
               <NumberField label="其他費用" value={trip.other} onChange={(v) => update("other", Number(v))} suffix="元" />
@@ -559,7 +545,7 @@ export default function Home() {
                 <div className="passenger" key={person.id}>
                   <span>{index + 1}</span>
                   <input value={person.name} onChange={(e) => update("passengers", trip.passengers.map((p) => p.id === person.id ? { ...p, name: e.target.value } : p))} aria-label={`${index === 0 ? "司機" : `乘客 ${index}`}姓名`} />
-                  <div className="weight"><input type="number" min="0" value={person.weight} onChange={(e) => update("passengers", trip.passengers.map((p) => p.id === person.id ? { ...p, weight: Math.max(0, Number(e.target.value)) } : p))} aria-label={`${person.name} 權重`} /><em>%</em></div>
+                  <div className="weight"><input type="number" min="0" step="any" value={person.weight} onChange={(e) => update("passengers", trip.passengers.map((p) => p.id === person.id ? { ...p, weight: Number.isFinite(Number(e.target.value)) ? Math.max(0, Number(e.target.value)) : 0 } : p))} aria-label={`${person.name} 權重`} /><em>%</em></div>
                   <b>{money(index === 0 ? (trip.mode === "everyone" ? result.driverSuggested : 0) : (result.shares[index - 1]?.suggested || 0))}</b>
                 </div>
               ))}
@@ -579,10 +565,10 @@ export default function Home() {
           </section>
 
           <div className="actions">
-            <button className="secondary" onClick={() => { setTrip({ ...demo, rate: fuelRateState.rate, fuelReferencePrice: fuelRateState.price, fuelEffectiveDate: fuelRateState.effectiveDate }); setEtcRoute(null); setEtcStart(""); setEtcEnd(""); notify("已重設為全員平均"); }}>重設</button>
-            <button className="secondary" onClick={saveTrip}>儲存這趟</button>
-            <button className="primary" onClick={() => copyShare(false)}>複製 LINE 簡潔版</button>
-            <button className="secondary wide" onClick={() => copyShare(true)}>複製明細版</button>
+            <button className="secondary" onClick={() => { setTrip({ ...demo, fuelPrice: fuelRateState.price, rate: fuelRateState.rate, fuelReferencePrice: fuelRateState.price, fuelEffectiveDate: fuelRateState.effectiveDate }); resetEtcUi(); notify("已重設為全員平均"); }}>重設</button>
+            <button className="secondary" onClick={saveTrip} disabled={!fareReady}>儲存這趟</button>
+            <button className="primary" onClick={() => copyShare(false)} disabled={!fareReady}>複製 LINE 簡潔版</button>
+            <button className="secondary wide" onClick={() => copyShare(true)} disabled={!fareReady}>複製明細版</button>
           </div>
         </>
       )}
@@ -591,7 +577,7 @@ export default function Home() {
         <section className="card standalone">
           <div className="section-heading"><div><small>TRIPS</small><h2>歷史行程</h2></div><span className="step-icon">↻</span></div>
           {history.length === 0 ? <div className="empty"><b>還沒有儲存的行程</b><p>算完一趟後按「儲存這趟」，下次就能快速套用。</p></div> :
-          <div className="history-list">{history.map((item) => <article key={item.id}><div><b>{item.name || "未命名行程"}</b><small>{item.distance} km · {item.savedAt ? new Date(item.savedAt).toLocaleDateString("zh-TW") : ""}</small></div><div><button onClick={() => { setTrip({ ...demo, ...item, passengers: migrateLegacyPassengers(item.passengers ?? [], item.totalPeople ?? demo.totalPeople), id: "current" }); setTab("calculator"); }}>載入</button><button className="danger" onClick={() => { const next = history.filter((h) => h.id !== item.id); setHistory(next); localStorage.setItem("carpool-history", JSON.stringify(next)); }}>刪除</button></div></article>)}</div>}
+          <div className="history-list">{history.map((item) => <article key={item.id}><div><b>{item.name || "未命名行程"}</b><small>{item.distance} km · {item.savedAt ? new Date(item.savedAt).toLocaleDateString("zh-TW") : ""}</small></div><div><button onClick={() => { setTrip({ ...demo, ...item, autoFuelRate: false, autoPureFuelPrice: false, passengers: migrateLegacyPassengers(item.passengers ?? [], item.totalPeople ?? demo.totalPeople), id: "current" }); resetEtcUi(); setTab("calculator"); }}>載入</button><button className="danger" onClick={() => { const next = history.filter((h) => h.id !== item.id); setHistory(next); localStorage.setItem("carpool-history", JSON.stringify(next)); }}>刪除</button></div></article>)}</div>}
         </section>
       )}
 
@@ -599,7 +585,7 @@ export default function Home() {
         <section className="card standalone">
           <div className="section-heading"><div><small>PREFERENCES</small><h2>偏好與資料</h2></div><span className="step-icon">⚙</span></div>
           <label className="field full"><span>顯示主題</span><select value={theme} onChange={(e) => setTheme(e.target.value as typeof theme)}><option value="system">跟隨系統</option><option value="light">淺色</option><option value="dark">深色</option></select></label>
-          <div className="settings-block"><h3>備份資料</h3><p>所有行程只儲存在目前裝置，不會上傳到伺服器。</p><button className="secondary" onClick={exportData}>匯出 JSON 備份</button><label className="import-button">匯入 JSON<input type="file" accept=".json,application/json" onChange={async (e) => { const file = e.target.files?.[0]; if (!file) return; try { const data = JSON.parse(await file.text()); if (data.trip) setTrip({ ...demo, ...data.trip, passengers: migrateLegacyPassengers(data.trip.passengers ?? [], data.trip.totalPeople ?? demo.totalPeople), id: "current" }); if (Array.isArray(data.history)) { const importedHistory = data.history.map((item: Trip) => ({ ...item, passengers: migrateLegacyPassengers(item.passengers ?? [], item.totalPeople ?? demo.totalPeople) })); setHistory(importedHistory); localStorage.setItem("carpool-history", JSON.stringify(importedHistory)); } if (data.fuelRateState) { setFuelRateState(data.fuelRateState); localStorage.setItem("carpool-fuel-rate", JSON.stringify(data.fuelRateState)); } notify("備份已匯入"); } catch { notify("備份格式不正確"); } }} /></label></div>
+          <div className="settings-block"><h3>備份資料</h3><p>所有行程只儲存在目前裝置，不會上傳到伺服器。</p><button className="secondary" onClick={exportData}>匯出 JSON 備份</button><label className="import-button">匯入 JSON<input type="file" accept=".json,application/json" onChange={async (e) => { const file = e.target.files?.[0]; if (!file) return; try { const data = JSON.parse(await file.text()); if (data.trip) { resetEtcUi(); setTrip({ ...demo, ...data.trip, autoPureFuelPrice: data.trip.autoPureFuelPrice ?? (!data.trip.savedAt && (data.trip.fuelPrice === undefined || data.trip.fuelPrice === demo.fuelPrice)), passengers: migrateLegacyPassengers(data.trip.passengers ?? [], data.trip.totalPeople ?? demo.totalPeople), id: "current" }); } if (Array.isArray(data.history)) { const importedHistory = data.history.map((item: Trip) => ({ ...item, passengers: migrateLegacyPassengers(item.passengers ?? [], item.totalPeople ?? demo.totalPeople) })); setHistory(importedHistory); localStorage.setItem("carpool-history", JSON.stringify(importedHistory)); } if (data.fuelRateState) { setFuelRateState(data.fuelRateState); localStorage.setItem("carpool-fuel-rate", JSON.stringify(data.fuelRateState)); } notify("備份已匯入"); } catch { notify("備份格式不正確"); } }} /></label></div>
           <div className="settings-block"><h3>ETC 官方資料</h3><p>交流道與牌價資料內建於網站，可離線使用，不需要 Google API 或任何付費服務。行程後仍可用遠通實際扣款覆蓋預估值。</p></div>
         </section>
       )}
