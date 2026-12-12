@@ -7,21 +7,28 @@ on:
     - cron: "17 */2 * * *"
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: fuel-price-update
+  cancel-in-progress: false
 
 jobs:
   update:
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+      actions: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-      - run: npm ci
       - run: npm run fuel:update
-      - name: Commit changed price
+      - name: Commit changed price and dispatch Pages
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if git diff --quiet -- public/data/fuel-price.json; then
             echo "Fuel price unchanged."
@@ -32,3 +39,8 @@ jobs:
           git add public/data/fuel-price.json
           git commit -m "Update CPC 95 fuel price"
           git push
+          # Pushes made with GITHUB_TOKEN do not trigger other push workflows.
+          if ! gh workflow run deploy-pages.yml --ref main; then
+            echo "::error::Fuel price was pushed, but dispatching Pages failed. Run Deploy GitHub Pages on main to publish the committed price."
+            exit 1
+          fi
